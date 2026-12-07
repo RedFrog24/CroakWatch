@@ -649,6 +649,14 @@
 -- v1.64: Five code comments reworded to describe their technique in plain terms. No change in
 --        behaviour.
 -- v1.66: A sixth such comment, on the Stats donut, reworded the same way. No change in behaviour.
+-- v1.67: The sound and Zone Watch switches are remembered. Sound (master), Camp Watch sound, Camp
+--        Watch lines in console and the Zone Watch box beside the zone name all came back ON at
+--        every start, so a user who turned Zone Watch off got it again the next run. They are saved
+--        with the rest of the server's file now, and a file from an older version reads as all ON,
+--        which is what those versions did.
+-- v1.68: The Zone Watch arrival sound has its own switch (Options > Sounds). Until now the only way
+--        to stop it was the master Sound switch, which silenced named-up alerts too, or turning
+--        Zone Watch off, which lost the lines as well. Camp Watch sound never covered it.
 
 local mq     = require('mq')
 local imgui  = require('ImGui')
@@ -661,7 +669,7 @@ if not okCatalog or type(catalog) ~= 'table' or type(catalog.zones) ~= 'table' t
     catalog = { zones = {} }
 end
 
-local VERSION   = '1.66'
+local VERSION   = '1.68'
 local launchArg = ...
 local myServer  = mq.TLO.EverQuest.Server() or ""
 
@@ -733,6 +741,12 @@ local lootWatch    = {}    -- global per-server list of { item, count, card } (c
 local quickReplies = {}    -- per-server preset reply strings (Camp Watch quick-reply)
 local quietZones   = {}    -- set of zone short names where Camp Watch stays quiet (hubs nobody camps in)
 local watchH       = 120   -- Camp Watch feed height in px, set by dragging its top edge
+-- On/off switches, saved since v1.67 (loadAll reads a missing one as on, as before).
+local soundOn      = true  -- master: every CroakWatch sound
+local zoneWatch    = true  -- Zone Watch (the box beside the zone name); badge + alerts off when false
+local watchSound   = true  -- Camp Watch sound (tell / OOC chime), also gated by soundOn
+local watchEcho    = true  -- arrival/departure lines also echo to the MQ console (the feed always gets them)
+local arrivalSound = true  -- Zone Watch arrival sound (intruder.wav), also gated by soundOn (v1.68)
 local curAchID     = nil
 local curZoneShort = ""
 local running      = true
@@ -1016,7 +1030,9 @@ local function saveAll()
     end
     mq.pickle(SAVE_FILE, { named = out, loot = lootWatch, replies = quickReplies, coin = coinTotal,
         itemval = lootValTotal, tribute = tribTotal, croaks = croakLog, drops = dropLog, catseen = catalogSeen,
-        theme = curTheme, quiet = quietZones, watchh = watchH, schema = 61 })
+        theme = curTheme, quiet = quietZones, watchh = watchH, schema = 61,
+        prefs = { sound = soundOn, zoneWatch = zoneWatch, watchSound = watchSound, watchEcho = watchEcho,
+                  arrival = arrivalSound } })
 end
 
 local function loadAll()
@@ -1093,6 +1109,11 @@ local function loadAll()
         guildhall = true, guildhall3 = true, guildhallsml = true, guildhalllrg = true,
     }
     watchH = tonumber(saved.watchh) or 120
+    -- Only an explicit false turns one off, so a file without prefs (older versions) reads as all on.
+    local prefs = saved.prefs or {}
+    soundOn, zoneWatch = prefs.sound ~= false, prefs.zoneWatch ~= false
+    watchSound, watchEcho = prefs.watchSound ~= false, prefs.watchEcho ~= false
+    arrivalSound = prefs.arrival ~= false
     for _, w in ipairs(lootWatch) do w.count = w.count or 0 end
     if oldSchema < 61 then migrated = true end   -- stamp schema=61 so the v0.61 interval reset runs once
     if migrated then saveAll() end   -- persist the cleanup immediately
@@ -1215,9 +1236,8 @@ end
 
 -- Alerts / sounds
 
-local soundOn = true
--- Zone Watch: alert + badge for non-group players in the zone.
-local zoneWatch       = true   -- feature toggle (zone-watch line); badge + alerts off when false
+-- Zone Watch: alert + badge for non-group players in the zone. (zoneWatch itself is declared with
+-- the other saved settings, above saveAll.)
 local zonePcs         = {}     -- last-seen set of other-player names, for the new-arrival diff
 local zonePcsList     = {}     -- {name, level, class, guild} for the hover tooltip
 local zonePcsBaseline = false  -- first scan after load/zone-change adopts silently (no alert spam)
@@ -1226,8 +1246,6 @@ local watchFeed     = {}       -- ring buffer { {t, kind, text} }, capped 500, n
 local watchUnread   = false    -- drives the blinking header (set on new event, cleared on expand)
 local watchNewCount = 0        -- count since last acknowledge (the "(N new)" badge)
 local watchOpen     = false    -- footer section expanded?
-local watchSound    = true     -- Camp Watch sound toggle (also gated by global soundOn)
-local watchEcho     = true     -- intruder lines also echo to the MQ console (feed always gets them)
 local repopDue      = nil      -- os.time() a zone repop was announced for (drives the header countdown)
 local lastWatchSound = 0       -- throttle: ms of the last OOC/zone chime (tells bypass it)
 -- Per-event sounds (swap the filenames to any WAV in assets/sounds/), and the speech plugin. One
@@ -1920,7 +1938,7 @@ local function pollZonePcs()
                 local desc = string.format("%s (%d %s)%s entered the zone", p.name, p.level, p.class,
                     p.guild ~= "" and (" <" .. p.guild .. ">") or "")
                 if watchEcho then warn(">> " .. desc) end   -- ASCII markers: chat has no italics, and
-                playWav(SOUND.intruder)                       -- >> / << scan far faster than reading the verb
+                if arrivalSound then playWav(SOUND.intruder) end   -- >> / << scan faster than the verb
                 watchPush("zone", desc)
             end
         end
@@ -3462,13 +3480,21 @@ local function renderOptionsTab()
             if imgui.IsItemHovered() then imgui.SetTooltip("restyles CroakWatch's artwork and colors - applies instantly.\nSemantic colors (green UP, yellow outsiders, teal hints) stay\nthe same in every theme so their meaning never changes.") end
             imgui.Separator()
             gold("Sounds")
+            local wasSound, wasWatch, wasEcho, wasArrival = soundOn, watchSound, watchEcho, arrivalSound
             soundOn = imgui.Checkbox("Sound (master - all CroakWatch sounds)", soundOn)
+            if imgui.IsItemHovered() then imgui.SetTooltip("every CroakWatch sound at once - named up, spawn window,\nloot, Camp Watch. Remembered between runs, like every\nswitch in this section.") end
             -- Camp Watch box shows unchecked (and ignores clicks) while master is off, so master-off
             -- reads as "both off". The watchSound preference is kept + restored when master returns.
             local newWatch = imgui.Checkbox("Camp Watch sound (tell / OOC chime)", soundOn and watchSound)
             if soundOn then watchSound = newWatch end
+            if imgui.IsItemHovered() then imgui.SetTooltip("the chime for a tell, an OOC line or a zone repop warning.\nPlayers arriving have their own switch, below.") end
+            local newArrival = imgui.Checkbox("Zone Watch arrival sound (player entered)", soundOn and arrivalSound)
+            if soundOn then arrivalSound = newArrival end
+            if imgui.IsItemHovered() then imgui.SetTooltip("plays when a player outside your group enters the zone.\nUncheck to keep the lines and the badge but lose the sound.\nPlayers leaving never make a sound.") end
             watchEcho = imgui.Checkbox("Camp Watch lines in console", watchEcho)
             if imgui.IsItemHovered() then imgui.SetTooltip("also echo 'X entered the zone' lines to the MQ console -\nuncheck to keep them ONLY in the Camp Watch feed below") end
+            if wasSound ~= soundOn or wasWatch ~= watchSound or wasEcho ~= watchEcho
+                or wasArrival ~= arrivalSound then saveAll() end
             renderSoundTest()
             imgui.Separator()
             gold("Quiet Zones")
@@ -3603,8 +3629,9 @@ local function renderMain()
     end
     renderRepopBadge()
     imgui.SameLine(0, 18)   -- zone watch joins the zone line: one full-width info row
-    zoneWatch = imgui.Checkbox("##zonewatch", zoneWatch)
-    if imgui.IsItemHovered() then imgui.SetTooltip("Zone watch - alert when non-group players enter the zone\n(sound + warning) or leave it (quiet note - they zoned,\ncamped or died; the spawn list can't tell which).\nNot in quiet zones like PoK - see Options > Quiet Zones.") end
+    local zw = imgui.Checkbox("##zonewatch", zoneWatch)
+    if zw ~= zoneWatch then zoneWatch = zw; saveAll() end
+    if imgui.IsItemHovered() then imgui.SetTooltip("Zone watch - alert when non-group players enter the zone\n(sound + warning) or leave it (quiet note - they zoned,\ncamped or died; the spawn list can't tell which).\nNot in quiet zones like PoK - see Options > Quiet Zones.\nThe arrival sound has its own switch in Options > Sounds.\nUncheck to turn it off - CroakWatch remembers.") end
     imgui.SameLine()
     if zoneWatch then
         local n = #zonePcsList
